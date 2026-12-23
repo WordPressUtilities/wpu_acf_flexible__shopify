@@ -6,18 +6,20 @@ Plugin Name: WPU ACF Flexible Shopify
 Plugin URI: https://github.com/WordPressUtilities/wpu_acf_flexible__shopify
 Update URI: https://github.com/WordPressUtilities/wpu_acf_flexible__shopify
 Description: Helper for WPU ACF Flexible with Shopify
-Version: 0.12.0
+Version: 0.13.0
 Author: Darklg
 Author URI: https://darklg.me/
 Text Domain: wpu_acf_flexible__shopify
-Requires at least: 6.2
+Requires at least: 6.9
 Requires PHP: 8.0
+Tested up to: 7.1
+Network: Optional
 License: MIT License
 License URI: https://opensource.org/licenses/MIT
 */
 
 class wpu_acf_flexible__shopify {
-    private $api_version = '2023-07';
+    private $api_version = '2026-10';
     private $shop_url_my = '';
     private $api_time_limit_usec = 500000;
     private $purge_cache_user_level = 'upload_files';
@@ -103,7 +105,6 @@ class wpu_acf_flexible__shopify {
         $exclude_drafts = apply_filters('wpu_acf_flexible__shopify__exclude_drafts', true);
         $endpoint_url = str_replace($this->shop_url_my, $this->get_api_url(), $endpoint_url);
         $response = wp_remote_get($endpoint_url);
-        usleep($this->api_time_limit_usec);
         if (is_array($response) && !is_wp_error($response)) {
             $list_tmp = json_decode($response['body'], true);
             if (isset($list_tmp[$key]) && is_array($list_tmp[$key])) {
@@ -121,6 +122,8 @@ class wpu_acf_flexible__shopify {
             $link = wp_remote_retrieve_header($response, 'link');
             $next_url = $this->extract_next_url($link);
             if ($next_url) {
+                /* Respect API rate limit between pages */
+                usleep($this->api_time_limit_usec);
                 $item_list = $this->get_paged_query($next_url, $item_list, $key);
             }
         }
@@ -139,22 +142,108 @@ class wpu_acf_flexible__shopify {
       Product
     ---------------------------------------------------------- */
 
+    public function get_product_fields() {
+        return apply_filters('wpu_acf_flexible__shopify__product_fields', array(
+            'id',
+            'title',
+            'handle',
+            'vendor',
+            'body_html',
+            'image',
+            'images',
+            'variants'
+        ));
+    }
+
     public function get_product($product_id = false) {
+        $products = $this->get_products(array($product_id));
+        return isset($products[$product_id]) ? $products[$product_id] : false;
+    }
+
+    /**
+     * Get several products with one API call for those missing or expired in cache
+     * @param  array  $product_ids  Shopify product IDs
+     * @return array                Product ID -> product object (same format as get_product)
+     */
+    public function get_products($product_ids = array()) {
         $shop_url = get_option('wpu_acfflexshopify__shop_url');
-        $endpoint_url = $this->get_api_url() . '/admin/api/' . $this->api_version . '/products/' . $product_id . '.json';
-        if (!$endpoint_url || !$shop_url) {
-            return false;
+        $api_url = $this->get_api_url();
+        if (!$shop_url || !$api_url || !is_array($product_ids)) {
+            return array();
         }
 
-        $p = $this->get_endpoint_value($endpoint_url, 'wpshopify_product_' . $product_id, 12 * 60 * 60);
+        $cache_duration = 12 * 60 * 60;
+        $retry_delay = 15 * 60;
 
-        $p->product_url = $shop_url . '/products/' . $p->product->handle;
+        /* Read cache : keep stale values as a fallback */
+        $items = array();
+        $ids_to_fetch = array();
+        foreach (array_unique(array_filter(array_map('absint', $product_ids))) as $product_id) {
+            $cache_id = 'wpshopify_product_' . $product_id;
+            $items[$product_id] = $this->wpubasefilecache->get_cache($cache_id, $cache_duration);
+            if (false === $items[$product_id]) {
+                $ids_to_fetch[] = $product_id;
+                $items[$product_id] = $this->wpubasefilecache->get_cache($cache_id, 0);
+            }
+        }
 
-        return $p;
+        /* Fetch missing or expired products */
+        // ponytail: no rate limit pause between chunks, add one if a page ever needs more than 250 products
+        foreach (array_chunk($ids_to_fetch, 250) as $chunk) {
+            $response = wp_remote_get($api_url . '/admin/api/' . $this->api_version . '/products.json?' . http_build_query(array(
+                'ids' => implode(',', $chunk),
+                'fields' => implode(',', $this->get_product_fields()),
+                'limit' => 250
+            )));
+            $body = json_decode(wp_remote_retrieve_body($response));
+            $is_valid_response = wp_remote_retrieve_response_code($response) == 200 && isset($body->products) && is_array($body->products);
+
+            $found = array();
+            if ($is_valid_response) {
+                foreach ($body->products as $product) {
+                    if (isset($product->id)) {
+                        $found[$product->id] = json_encode(array('product' => $product));
+                    }
+                }
+            }
+
+            foreach ($chunk as $product_id) {
+                $cache_id = 'wpshopify_product_' . $product_id;
+                if (isset($found[$product_id])) {
+                    $items[$product_id] = $found[$product_id];
+                    $this->wpubasefilecache->set_cache($cache_id, $items[$product_id]);
+                    continue;
+                }
+
+                /* Unknown product, or never cached : store a "not available" marker */
+                if ($is_valid_response || false === $items[$product_id]) {
+                    $items[$product_id] = '0';
+                    $this->wpubasefilecache->set_cache($cache_id, $items[$product_id]);
+                }
+
+                /* Keep current value, retry later */
+                touch($this->wpubasefilecache->get_cache_dir() . $cache_id, time() - $cache_duration + $retry_delay);
+            }
+        }
+
+        $products = array();
+        foreach ($items as $product_id => $item) {
+            $p = is_string($item) ? json_decode($item) : false;
+            if (!is_object($p) || !isset($p->product->handle)) {
+                continue;
+            }
+            $p->product_url = $shop_url . '/products/' . $p->product->handle;
+            $products[$product_id] = $p;
+        }
+
+        return $products;
     }
 
     public function get_product_html($product_id = false) {
         $p = $this->get_product($product_id);
+        if (!$p) {
+            return '';
+        }
         $product_name = $p->product->title;
         $html = '';
         $html .= '<div class="product-html">';
@@ -180,7 +269,6 @@ class wpu_acf_flexible__shopify {
         /* Outdated transient : get new cache */
         if (!$item) {
             $response = wp_remote_get($endpoint_url);
-            usleep($this->api_time_limit_usec);
             /* If response is valid, find if it’s a correct item */
             if (is_array($response) && !is_wp_error($response)) {
                 $p = json_decode($response['body']);
